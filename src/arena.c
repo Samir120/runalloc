@@ -15,6 +15,17 @@ ra_chunk *ra_arena_grow(void) {
     ra_chunk *chunk = mapping;
     chunk->next = chunks;
     chunk->size = RA_CHUNK_SIZE;
+
+    // Nothing precedes the first block, so its RA_PREV_IN_USE is set for good.
+    ra_set_header(ra_chunk_first(chunk), RA_CHUNK_USABLE, RA_PREV_IN_USE);
+    ra_block *sentinel = ra_chunk_sentinel(chunk);
+    ra_set_header(sentinel, 0, RA_IN_USE);
+    sentinel->header.prev_size = RA_CHUNK_USABLE;
+
     chunks = chunk;
     return chunk;
+}
+
+ra_chunk *ra_arena_chunks(void) {
+    return chunks;
 }

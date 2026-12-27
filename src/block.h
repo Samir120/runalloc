@@ -59,4 +59,46 @@ static inline size_t ra_round_up(size_t n, size_t align) {
     return true;
 }
 
+// The helpers below take any block inside a chunk, the sentinel included, unless
+// noted otherwise. The sentinel is a bare header: only its header may be accessed.
+// Lock: held.
+
+static inline size_t ra_block_size(const ra_block *block) {
+    return block->header.size_flags & ~RA_FLAG_MASK;
+}
+
+static inline bool ra_block_in_use(const ra_block *block) {
+    return (block->header.size_flags & RA_IN_USE) != 0;
+}
+
+static inline bool ra_block_prev_in_use(const ra_block *block) {
+    return (block->header.size_flags & RA_PREV_IN_USE) != 0;
+}
+
+// Pre:  block is not the sentinel.
+static inline ra_block *ra_block_next(ra_block *block) {
+    return (ra_block *)((unsigned char *)block + ra_block_size(block));
+}
+
+// Pre:  the previous block is free; otherwise prev_size is meaningless.
+static inline ra_block *ra_block_prev(ra_block *block) {
+    return (ra_block *)((unsigned char *)block - block->header.prev_size);
+}
+
+// Pre:  block is not the sentinel.
+static inline void *ra_block_payload(ra_block *block) {
+    return (unsigned char *)block + RA_HEADER_SIZE;
+}
+
+// Pre:  ptr was returned by ra_block_payload.
+static inline ra_block *ra_block_from_payload(void *ptr) {
+    return (ra_block *)((unsigned char *)ptr - RA_HEADER_SIZE);
+}
+
+// Pre:  size is a multiple of RA_ALIGN; flags has no bits outside RA_FLAG_MASK.
+// Post: size and flags are replaced; prev_size is untouched.
+static inline void ra_set_header(ra_block *block, size_t size, size_t flags) {
+    block->header.size_flags = size | flags;
+}
+
 #endif
