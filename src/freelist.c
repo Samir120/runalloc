@@ -1,0 +1,97 @@
+#include "freelist.h"
+
+#include "debug.h"
+
+// Head of the list. The first block's bk and the last block's fd are nullptr.
+// Lock: held.
+static ra_block *head = nullptr;
+
+// Pre:  block is free and not on the list.
+// Lock: held.
+static void list_push(ra_block *block) {
+    block->fd = head;
+    block->bk = nullptr;
+    if (head != nullptr) {
+        head->bk = block;
+    }
+    head = block;
+}
+
+// Pre:  block is on the list.
+// Lock: held.
+static void list_remove(ra_block *block) {
+    if (block->bk == nullptr) {
+        RA_ASSERT(head == block);
+        head = block->fd;
+    } else {
+        RA_ASSERT(block->bk->fd == block);
+        block->bk->fd = block->fd;
+    }
+    if (block->fd != nullptr) {
+        RA_ASSERT(block->fd->bk == block);
+        block->fd->bk = block->bk;
+    }
+}
+
+// Cuts an in-use block down to size bytes and frees the rest, unless the rest is
+// too small to be a block.
+// Pre:  block is in use; size is a block size <= ra_block_size(block).
+// Lock: held.
+static void split(ra_block *block, size_t size) {
+    RA_ASSERT(ra_block_in_use(block));
+    RA_ASSERT(size <= ra_block_size(block));
+
+    size_t rest = ra_block_size(block) - size;
+    if (rest < RA_MIN_BLOCK) {
+        return;
+    }
+    ra_set_header(block, size, block->header.size_flags & RA_FLAG_MASK);
+    ra_block *tail = ra_block_next(block);
+    ra_set_header(tail, rest, RA_PREV_IN_USE);
+    ra_freelist_add(tail);
+}
+
+void ra_freelist_add(ra_block *block) {
+    // If block merges into the one before it, this header is left behind inside the
+    // merged block. Clearing the flag first lets ra_free recognise a double free for
+    // as long as those bytes are not reused.
+    block->header.size_flags &= ~RA_IN_USE;
+
+    size_t size = ra_block_size(block);
+    ra_block *next = ra_block_next(block);
+    if (!ra_block_in_use(next)) {
+        list_remove(next);
+        size += ra_block_size(next);
+    }
+    if (!ra_block_prev_in_use(block)) {
+        block = ra_block_prev(block);
+        list_remove(block);
+        size += ra_block_size(block);
+    }
+
+    // Free blocks are never neighbours, so whatever precedes the merged block is in use.
+    RA_ASSERT(ra_block_prev_in_use(block));
+    ra_set_header(block, size, RA_PREV_IN_USE);
+
+    next = ra_block_next(block);
+    next->header.prev_size = size;
+    next->header.size_flags &= ~RA_PREV_IN_USE;
+    list_push(block);
+}
+
+ra_block *ra_freelist_take(size_t size) {
+    for (ra_block *block = head; block != nullptr; block = block->fd) {
+        if (ra_block_size(block) >= size) {
+            list_remove(block);
+            block->header.size_flags |= RA_IN_USE;
+            ra_block_next(block)->header.size_flags |= RA_PREV_IN_USE;
+            split(block, size);
+            return block;
+        }
+    }
+    return nullptr;
+}
+
+const ra_block *ra_freelist_first(void) {
+    return head;
+}

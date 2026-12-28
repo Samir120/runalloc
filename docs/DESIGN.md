@@ -76,13 +76,13 @@ src/arena.c/.h       chunk mapping, chunk list, sentinel blocks
 src/freelist.c/.h    bins, insert/remove, split, coalesce, ra_bin_index
 src/large.c/.h       dedicated-mapping path (mmap / munmap / mremap)
 src/runalloc.c       public functions: argument checks, locking, dispatch
-src/debug.c/.h       ra_check_heap, ra_get_stats, ra_log, RA_ASSERT, env flags
+src/debug.c/.h       ra_debug_check_heap, ra_get_stats, ra_log, RA_ASSERT, env flags
 shim/shim.c          libc-named exports → ra_*
-tests/               check.h, test_basic, test_align, test_realloc, test_large, test_threads, stress
+tests/               check.h, test_basic, test_align, test_heap, test_freelist, test_realloc, test_large, test_threads, stress
 bench/bench.c        workloads; built once against ra_* and once against glibc (-DRA_BENCH_GLIBC)
 ```
 
-Dependency direction is strictly downward: `shim` → `runalloc` → {`freelist`, `large`, `debug`} → `arena` → `block`. `src/` never includes anything from `shim/`, `tests/` or `bench/`. Only `runalloc.c` takes the lock; everything below it documents `Lock: held` and never locks.
+Dependency direction is strictly downward: `shim` → `runalloc` → {`freelist`, `large`, `debug`} → `arena` → `block`. `freelist` and `debug` are on the same level and use each other: `freelist.c` needs `RA_ASSERT`, and the checker in `debug.c` reads the free list. Only the `.c` files do this; neither header includes the other. `src/` never includes anything from `shim/`, `tests/` or `bench/`. Only `runalloc.c` takes the lock; everything below it documents `Lock: held` and never locks.
 
 ## Memory layout
 
@@ -174,10 +174,10 @@ Lock is held throughout each of these.
 5. Set `RA_IN_USE`; set `RA_PREV_IN_USE` on the next header. Return the payload.
 
 **Free (`ra_free`)**
-1. `nullptr` → return. Recover the header. `RA_MMAPPED` → unlink from the large list, `munmap`, return.
+1. `nullptr` → return. Recover the header. `RA_MMAPPED` → unlink from the large list, `munmap`, return. Otherwise clear `RA_IN_USE` before anything is merged, so that a double free finds the flag cleared even when this header ends up inside a larger block.
 2. If the next block is free: remove it from its bin, merge (`size += next.size`).
 3. If `RA_PREV_IN_USE` is clear: locate the previous block via `prev_size`, remove it from its bin, merge into it (the merged block starts at prev).
-4. Clear `RA_IN_USE`; write the footer (next header's `prev_size`) and clear the next header's `RA_PREV_IN_USE`. Insert into its bin.
+4. Write the footer (next header's `prev_size`) and clear the next header's `RA_PREV_IN_USE`. Insert into its bin.
 
 After step 4 no two adjacent blocks are free. That is an invariant the checker enforces.
 
@@ -194,6 +194,8 @@ After step 4 no two adjacent blocks are free. That is an invariant the checker e
 **Chunk growth**: `mmap(nullptr, RA_CHUNK_SIZE, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)`; on `MAP_FAILED` return `nullptr` and let the caller report `ENOMEM`. The new chunk is pushed onto the chunk list head and returned.
 
 ## Invariants (`ra_check_heap`)
+
+The checker is `ra_debug_check_heap` in `debug.c`, which expects the lock to be held. The public `ra_check_heap` in `runalloc.c` takes the lock and calls it; `RUNALLOC_CHECK=1` calls it directly from inside a public function that already holds the lock.
 
 For every chunk, walking from the first header to the sentinel:
 

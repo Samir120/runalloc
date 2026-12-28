@@ -4,6 +4,7 @@
 #include "runalloc.h"
 
 #include <signal.h>
+#include <stdint.h>
 #include <sys/prctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -59,8 +60,16 @@ static void break_size_to_zero(ra_block *block) {
     ra_set_header(block, 0, RA_IN_USE | RA_PREV_IN_USE);
 }
 
+static void break_size_past_end(ra_block *block) {
+    block->header.size_flags += RA_CHUNK_SIZE;
+}
+
 static void break_in_use(ra_block *block) {
     block->header.size_flags &= ~RA_IN_USE;
+}
+
+static void break_prev_in_use(ra_block *block) {
+    ra_block_next(block)->header.size_flags &= ~RA_PREV_IN_USE;
 }
 
 static void break_flags(ra_block *block) {
@@ -77,8 +86,73 @@ static void double_free(ra_block *block) {
     ra_free(ra_block_payload(block));
 }
 
+// The second block merges into the first, so its header no longer starts a block.
+static void double_free_merged(ra_block *block) {
+    ra_block *guard = ra_block_next(block);
+    ra_free(ra_block_payload(block));
+    ra_free(ra_block_payload(guard));
+    ra_free(ra_block_payload(guard));
+}
+
+// Cuts a free block in two and gets everything right except that the halves are
+// neighbours.
+static void break_coalescing(ra_block *block) {
+    ra_free(ra_block_payload(block));
+    size_t size = ra_block_size(block);
+    size_t half = RA_MIN_BLOCK;
+    ra_block *next = ra_block_next(block);
+
+    ra_set_header(block, half, RA_PREV_IN_USE);
+    ra_block *tail = ra_block_next(block);
+    ra_set_header(tail, size - half, 0);
+    tail->header.prev_size = half;
+    next->header.prev_size = size - half;
+
+    tail->bk = block;
+    tail->fd = block->fd;
+    tail->fd->bk = tail;
+    block->fd = tail;
+}
+
+// Every block after the first one drops off the list.
+static void break_fd(ra_block *block) {
+    ra_free(ra_block_payload(block));
+    block->fd = nullptr;
+}
+
+static void break_bk(ra_block *block) {
+    ra_free(ra_block_payload(block));
+    block->bk = (ra_block *)(uintptr_t)8;
+}
+
+// The list goes on after its last block.
+static void break_list_end(ra_block *block) {
+    ra_free(ra_block_payload(block));
+    block->fd->fd = (ra_block *)(uintptr_t)8;
+}
+
+// Links a node that lies inside a free block, as if a merge had forgotten to remove
+// it. All links are consistent, so only the length of the list gives it away.
+static void break_list_length(ra_block *block) {
+    ra_free(ra_block_payload(block));
+    ra_block *stale = block + 1;
+    ra_set_header(stale, RA_MIN_BLOCK, RA_PREV_IN_USE);
+    stale->bk = block;
+    stale->fd = block->fd;
+    stale->fd->bk = stale;
+    block->fd = stale;
+}
+
+// The headers agree that the block is in use, but it is still on the list.
+static void break_membership(ra_block *block) {
+    ra_free(ra_block_payload(block));
+    block->header.size_flags |= RA_IN_USE;
+    ra_block_next(block)->header.size_flags |= RA_PREV_IN_USE;
+}
+
 // Applies damage to a live block in a child process and expects the child to die
-// from abort(). The parent's heap is unaffected.
+// from abort(). The parent's heap is unaffected. Once damage frees the block, the
+// list is that block followed by the rest of the chunk.
 static void check_aborts(void (*damage)(ra_block *)) {
     void *p = ra_malloc(100);
     void *guard = ra_malloc(16);
@@ -109,10 +183,19 @@ int main(void) {
     ra_log("test_heap: ra_log prints", 0xabc);
     check_aborts(break_size);
     check_aborts(break_size_to_zero);
+    check_aborts(break_size_past_end);
     check_aborts(break_in_use);
+    check_aborts(break_prev_in_use);
     check_aborts(break_flags);
     check_aborts(break_footer);
     check_aborts(double_free);
+    check_aborts(double_free_merged);
+    check_aborts(break_coalescing);
+    check_aborts(break_fd);
+    check_aborts(break_bk);
+    check_aborts(break_list_end);
+    check_aborts(break_list_length);
+    check_aborts(break_membership);
 
     ra_check_heap();
     return EXIT_SUCCESS;

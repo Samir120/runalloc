@@ -2,6 +2,7 @@
 
 #include "arena.h"
 #include "block.h"
+#include "freelist.h"
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -111,10 +112,36 @@ static void check_prev(const ra_chunk *chunk, const ra_block *block, const ra_bl
     }
 }
 
-static void check_chunk(ra_chunk *chunk) {
+// Post: the chunk whose block area contains block, or nullptr if there is none or
+//       block is misaligned. Only the address is examined, block is not accessed.
+static const ra_chunk *chunk_of(const ra_block *block) {
+    uintptr_t address = (uintptr_t)block;
+    if (address % RA_ALIGN != 0) {
+        return nullptr;
+    }
+    for (ra_chunk *chunk = ra_arena_chunks(); chunk != nullptr; chunk = chunk->next) {
+        if (address >= (uintptr_t)ra_chunk_first(chunk) &&
+            address < (uintptr_t)ra_chunk_sentinel(chunk)) {
+            return chunk;
+        }
+    }
+    return nullptr;
+}
+
+// Post: true if the list leads to block: from its predecessor, or from the head.
+static bool is_listed(const ra_block *block) {
+    if (block->bk == nullptr) {
+        return ra_freelist_first() == block;
+    }
+    return chunk_of(block->bk) != nullptr && block->bk->fd == block;
+}
+
+// Post: the number of free blocks in chunk.
+static size_t check_chunk(ra_chunk *chunk) {
     ra_block *sentinel = ra_chunk_sentinel(chunk);
     ra_block *prev = nullptr;
     ra_block *block = ra_chunk_first(chunk);
+    size_t free_blocks = 0;
 
     // Every step advances by at least RA_MIN_BLOCK and never past the sentinel, so
     // the loop ends exactly on it, and then the sizes add up to the usable size.
@@ -128,6 +155,13 @@ static void check_chunk(ra_chunk *chunk) {
         require((flags & ~(RA_IN_USE | RA_PREV_IN_USE)) == 0, "unexpected flag bits", chunk, block);
         check_prev(chunk, block, prev);
 
+        if (!ra_block_in_use(block)) {
+            // check_prev has just confirmed this flag.
+            require(ra_block_prev_in_use(block), "two adjacent free blocks", chunk, block);
+            require(is_listed(block), "free block is not on the free list", chunk, block);
+            free_blocks++;
+        }
+
         prev = block;
         block = ra_block_next(block);
     }
@@ -135,10 +169,32 @@ static void check_chunk(ra_chunk *chunk) {
     require(ra_block_size(sentinel) == 0, "sentinel size is not 0", chunk, sentinel);
     require(ra_block_in_use(sentinel), "sentinel is not marked in use", chunk, sentinel);
     check_prev(chunk, sentinel, prev);
+    return free_blocks;
+}
+
+// Pre:  every chunk has passed check_chunk; free_blocks is the sum of the results.
+static void check_free_list(size_t free_blocks) {
+    const ra_block *prev = nullptr;
+    size_t listed = 0;
+
+    // Each node has one bk and must match the node we came from, so no node can be
+    // reached twice and the loop ends even if the links are corrupt.
+    for (const ra_block *block = ra_freelist_first(); block != nullptr; block = block->fd) {
+        const ra_chunk *chunk = chunk_of(block);
+        require(chunk != nullptr, "free list leads outside the heap", chunk, block);
+        require(!ra_block_in_use(block), "block on the free list is in use", chunk, block);
+        require(block->bk == prev, "bk disagrees with the previous list node", chunk, block);
+        prev = block;
+        listed++;
+    }
+    require(listed == free_blocks, "free list length disagrees with the free block count", nullptr,
+            nullptr);
 }
 
 void ra_debug_check_heap(void) {
+    size_t free_blocks = 0;
     for (ra_chunk *chunk = ra_arena_chunks(); chunk != nullptr; chunk = chunk->next) {
-        check_chunk(chunk);
+        free_blocks += check_chunk(chunk);
     }
+    check_free_list(free_blocks);
 }
