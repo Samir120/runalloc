@@ -26,6 +26,16 @@ static void add(ra_block *block) {
     ra_check_heap();
 }
 
+// Post: the result of the resize; a refused one has left the size alone.
+static bool resize(ra_block *block, size_t size) {
+    size_t before = ra_block_size(block);
+    bool resized = ra_freelist_resize(block, size);
+    CHECK(ra_block_in_use(block));
+    CHECK(resized || ra_block_size(block) == before);
+    ra_check_heap();
+    return resized;
+}
+
 // Frees three neighbours in every order. Together the orders cover a merge with no
 // neighbour, the next one, the previous one and both.
 static void test_merge_orders(void) {
@@ -78,6 +88,69 @@ static void test_exhaust(void) {
     CHECK(heap_is_whole());
 }
 
+static void test_shrink(void) {
+    ra_block *block = take(256);
+    ra_block *guard = take(32);
+
+    // 16 bytes are too few for a block of their own, so the block keeps them.
+    CHECK(resize(block, 240));
+    CHECK(ra_block_size(block) == 256);
+
+    // The next block is in use: the tail becomes a free block between the two.
+    CHECK(resize(block, 128));
+    CHECK(ra_block_size(block) == 128);
+    ra_block *tail = ra_block_next(block);
+    CHECK(!ra_block_in_use(tail));
+    CHECK(ra_block_next(tail) == guard);
+
+    // The next block is free: the new tail merges with it.
+    CHECK(resize(block, 64));
+    CHECK(ra_block_size(block) == 64);
+    tail = ra_block_next(block);
+    CHECK(ra_block_size(tail) == 256 - 64);
+    CHECK(ra_block_next(tail) == guard);
+
+    add(block);
+    add(guard);
+    CHECK(heap_is_whole());
+}
+
+static void test_grow(void) {
+    ra_block *block = take(64);
+    ra_block *next = take(128);
+    ra_block *guard = take(32);
+
+    CHECK(!resize(block, 80)); // the next block is in use
+    add(next);
+    CHECK(!resize(block, 64 + 128 + 16)); // free, but 16 bytes too small
+
+    // Part of the next block: the rest of it stays free.
+    CHECK(resize(block, 96));
+    CHECK(ra_block_size(block) == 96);
+    CHECK(!ra_block_in_use(ra_block_next(block)));
+    CHECK(ra_block_next(ra_block_next(block)) == guard);
+
+    // 16 bytes would be left over, so the block takes all of it.
+    CHECK(resize(block, 64 + 128 - 16));
+    CHECK(ra_block_size(block) == 64 + 128);
+    CHECK(ra_block_next(block) == guard);
+
+    add(guard);
+    add(block);
+    CHECK(heap_is_whole());
+}
+
+// Growing stops at the sentinel.
+static void test_grow_to_chunk_end(void) {
+    ra_block *block = take(32);
+    CHECK(!resize(block, RA_CHUNK_USABLE + RA_ALIGN));
+    CHECK(resize(block, RA_CHUNK_USABLE));
+    CHECK(ra_freelist_first() == nullptr);
+    CHECK(!resize(block, RA_CHUNK_USABLE + RA_ALIGN));
+    add(block);
+    CHECK(heap_is_whole());
+}
+
 int main(void) {
     CHECK(ra_freelist_first() == nullptr);
     CHECK(ra_freelist_take(RA_MIN_BLOCK) == nullptr);
@@ -90,5 +163,8 @@ int main(void) {
     test_merge_orders();
     test_merge_checkerboard();
     test_exhaust();
+    test_shrink();
+    test_grow();
+    test_grow_to_chunk_end();
     return EXIT_SUCCESS;
 }

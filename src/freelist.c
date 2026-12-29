@@ -92,6 +92,25 @@ ra_block *ra_freelist_take(size_t size) {
     return nullptr;
 }
 
+bool ra_freelist_resize(ra_block *block, size_t size) {
+    RA_ASSERT(ra_block_in_use(block));
+
+    size_t available = ra_block_size(block);
+    if (available < size) {
+        // The sentinel is in use, so this never reaches past the end of the chunk.
+        ra_block *next = ra_block_next(block);
+        if (ra_block_in_use(next) || available + ra_block_size(next) < size) {
+            return false;
+        }
+        list_remove(next);
+        available += ra_block_size(next);
+        ra_set_header(block, available, block->header.size_flags & RA_FLAG_MASK);
+        ra_block_next(block)->header.size_flags |= RA_PREV_IN_USE;
+    }
+    split(block, size);
+    return true;
+}
+
 const ra_block *ra_freelist_first(void) {
     return head;
 }
