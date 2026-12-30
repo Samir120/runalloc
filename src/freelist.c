@@ -2,6 +2,8 @@
 
 #include "debug.h"
 
+#include <stdint.h>
+
 // Head of the list. The first block's bk and the last block's fd are nullptr.
 // Lock: held.
 static ra_block *head = nullptr;
@@ -109,6 +111,25 @@ bool ra_freelist_resize(ra_block *block, size_t size) {
     }
     split(block, size);
     return true;
+}
+
+ra_block *ra_freelist_align(ra_block *block, size_t size, size_t alignment) {
+    RA_ASSERT(ra_block_in_use(block));
+    RA_ASSERT(ra_block_size(block) >= size + alignment + RA_MIN_BLOCK);
+
+    uintptr_t payload = (uintptr_t)ra_block_payload(block);
+    if (payload % alignment != 0) {
+        // The bytes in front become a block of their own, so an aligned address less
+        // than RA_MIN_BLOCK away is too close; the next one is taken instead.
+        size_t lead = ra_round_up(payload + RA_MIN_BLOCK, alignment) - payload;
+        ra_block *front = block;
+        block = (ra_block *)((unsigned char *)front + lead);
+        ra_set_header(block, ra_block_size(front) - lead, RA_IN_USE | RA_PREV_IN_USE);
+        ra_set_header(front, lead, front->header.size_flags & RA_FLAG_MASK);
+        ra_freelist_add(front);
+    }
+    split(block, size);
+    return block;
 }
 
 const ra_block *ra_freelist_first(void) {

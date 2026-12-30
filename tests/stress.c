@@ -50,15 +50,24 @@ static const unsigned char *pattern(size_t index) {
     return &counting[index * 31 % 256];
 }
 
-// 1 in 16 goes through ra_calloc.
+// 1 in 32 goes through ra_aligned_alloc, 1 in 16 through ra_calloc.
 static void slot_alloc(size_t index) {
     slot *s = &slots[index];
     s->size = random_size();
-    bool zeroed = rng_below(16) == 0;
-    s->ptr = zeroed ? ra_calloc(1, s->size) : ra_malloc(s->size);
+    size_t choice = rng_below(32);
+    size_t alignment = 16;
+    if (choice == 0) {
+        alignment = (size_t)32 << rng_below(8); // 32 to 4096
+        s->ptr = ra_aligned_alloc(alignment, s->size);
+    } else if (choice <= 2) {
+        s->ptr = ra_calloc(1, s->size);
+        CHECK(s->ptr != nullptr);
+        CHECK(memcmp(s->ptr, zeros, s->size) == 0);
+    } else {
+        s->ptr = ra_malloc(s->size);
+    }
     CHECK(s->ptr != nullptr);
-    CHECK((uintptr_t)s->ptr % 16 == 0);
-    CHECK(!zeroed || memcmp(s->ptr, zeros, s->size) == 0);
+    CHECK((uintptr_t)s->ptr % alignment == 0);
     memcpy(s->ptr, pattern(index), s->size);
 }
 

@@ -82,7 +82,7 @@ tests/               check.h, test_basic, test_align, test_heap, test_freelist, 
 bench/bench.c        workloads; built once against ra_* and once against glibc (-DRA_BENCH_GLIBC)
 ```
 
-Dependency direction is strictly downward: `shim` → `runalloc` → {`freelist`, `large`, `debug`} → `arena` → `block`. `freelist` and `debug` are on the same level and use each other: `freelist.c` needs `RA_ASSERT`, and the checker in `debug.c` reads the free list. Only the `.c` files do this; neither header includes the other. `src/` never includes anything from `shim/`, `tests/` or `bench/`. Only `runalloc.c` takes the lock; everything below it documents `Lock: held` and never locks.
+Dependency direction is strictly downward: `shim` → `runalloc` → {`freelist`, `large`, `debug`} → `arena` → `block`. `freelist`, `large` and `debug` are on the same level: `freelist.c` and `large.c` need `RA_ASSERT`, and the checker in `debug.c` reads the free list and the large list. Only the `.c` files do this; none of the three headers includes another. `src/` never includes anything from `shim/`, `tests/` or `bench/`. Only `runalloc.c` takes the lock; everything below it documents `Lock: held` and never locks.
 
 ## Memory layout
 
@@ -95,6 +95,7 @@ Dependency direction is strictly downward: `shim` → `runalloc` → {`freelist`
 | `RA_MIN_BLOCK` | 32 | header + room for two list pointers |
 | `RA_CHUNK_SIZE` | 1 MiB | size of each `mmap`ed chunk |
 | `RA_LARGE_THRESHOLD` | 128 KiB | block sizes ≥ this get a dedicated mapping |
+| `RA_PAGE_SIZE` | 4096 | granularity of dedicated mappings (in `large.h`) |
 | `RA_NBINS` | 70 | 63 exact + 7 geometric |
 
 All are `constexpr size_t`. `static_assert`s pin: `RA_HEADER_SIZE == 16`, `RA_MIN_BLOCK % RA_ALIGN == 0`, `RA_CHUNK_SIZE % 4096 == 0`, `RA_LARGE_THRESHOLD < RA_CHUNK_SIZE`, `alignof(max_align_t) <= RA_ALIGN`.
@@ -150,7 +151,7 @@ A block size ≥ `RA_LARGE_THRESHOLD` gets its own mapping of `ra_round_up(block
   └──────────────────┴────────────────────┴─────────────────────────┘
 ```
 
-`ra_large` links all live large blocks into a doubly-linked list so the walker and `ra_stats` can reach them. For large blocks `prev_size` is reused as the header's offset from the mapping start (16 in the ordinary case; larger for aligned requests, see below), and `size` is the mapping length minus that offset, so `mapping = header − prev_size` and `mapping_len = prev_size + size`. The payload is at offset 32 and therefore 16-aligned. `ra_free` unlinks and `munmap`s; `ra_realloc` uses `mremap(MREMAP_MAYMOVE)` and relinks if the mapping moved. Large blocks are never in a chunk or a bin.
+`ra_large` links all live large blocks into a doubly-linked list so the walker and `ra_stats` can reach them. It always sits directly in front of the header, so the walker finds the header without knowing the offset. For large blocks `prev_size` is reused as the header's offset from the mapping start, and `size` is the mapping length minus that offset, so `mapping = header − prev_size` and `mapping_len = prev_size + size`. In the ordinary case shown above the offset is 16 and the payload is at offset 32, therefore 16-aligned. For aligned requests the offset can be larger; the unused gap is then at the start of the mapping, in front of `ra_large`. `ra_free` unlinks and `munmap`s; `ra_realloc` unlinks, calls `mremap(MREMAP_MAYMOVE)` and links the block again at its new address. Large blocks are never in a chunk or a bin.
 
 ### Bins
 
@@ -182,14 +183,18 @@ Lock is held throughout each of these.
 After step 4 no two adjacent blocks are free. That is an invariant the checker enforces.
 
 **Reallocate (`ra_realloc`)**
-1. `nullptr` → `ra_malloc`. `size == 0` → `ra_free`, return `nullptr`. `RA_MMAPPED` → `mremap` to the new rounded size (or fall through to copy if the new size is below the threshold).
+1. `nullptr` → `ra_malloc`. `size == 0` → `ra_free`, return `nullptr`. If the block is large and the new block size is ≥ `RA_LARGE_THRESHOLD` → `mremap` to the new rounded size. If only one of the two holds, the block crosses the threshold → step 4, even if a chunk block had room to grow in place: once it has a mapping of its own, later growth is an `mremap` instead of a copy.
 2. New block size ≤ current: split off the tail if ≥ `RA_MIN_BLOCK` (the tail is freed through the normal coalescing path so it merges with a free neighbour); return the same pointer.
 3. Next block free and `current + next ≥ new`: remove next from its bin, merge, then split as in step 2; return the same pointer.
-4. Otherwise `ra_malloc(new)`, `memcpy` the old usable size, `ra_free(old)`. If the allocation fails, the old block is untouched and `nullptr` is returned.
+4. Otherwise `ra_malloc(new)`, `memcpy` the smaller of the old usable size and the new size, `ra_free(old)`. If the allocation fails, the old block is untouched and `nullptr` is returned.
 
 **Zeroed (`ra_calloc`)**: `__builtin_mul_overflow` → `ENOMEM`; `ra_malloc`; `memset` to zero. (Day 12 may skip the `memset` for a fresh large mapping, which the kernel already zeroed.)
 
-**Aligned (`ra_aligned_alloc`)**: validate; `align ≤ 16` → `ra_malloc`. Otherwise request `size + align + RA_MIN_BLOCK` through the ordinary path, find the first 16-aligned-header position whose payload is `align`-aligned and at least `RA_MIN_BLOCK` past the start, split the leading part off as a free block (freed through the normal path), then trim the tail as in realloc step 2. Large aligned requests (`≥ RA_LARGE_THRESHOLD`) map `size + align` bytes and place the header at the first offset ≥ 32 whose payload is `align`-aligned; `prev_size` records that offset so `ra_free` can recover the mapping start. The leading gap is wasted, never split.
+**Aligned (`ra_aligned_alloc`)**: validate; `align ≤ 16` → `ra_malloc`. Otherwise compute `padded = block_size + align + RA_MIN_BLOCK`; overflow → `ENOMEM`.
+- `padded < RA_LARGE_THRESHOLD`: take a block of `padded` bytes from a chunk. If its payload is not `align`-aligned already, move the start of the block to the first position whose payload is `align`-aligned and which is at least `RA_MIN_BLOCK` further on; the part in front becomes a block of its own and is freed through the normal path. Then trim the tail as in realloc step 2.
+- Otherwise, which includes a small size with a huge alignment: map `block_size + align − RA_HEADER_SIZE` bytes, rounded up to whole pages, and place the payload at the first `align`-aligned address at least 32 bytes into the mapping. `prev_size` records the header's offset so `ra_free` can recover the mapping start. The leading gap is wasted, never split.
+
+`ra_realloc` does not preserve an alignment above 16.
 
 **Chunk growth**: `mmap(nullptr, RA_CHUNK_SIZE, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)`; on `MAP_FAILED` return `nullptr` and let the caller report `ENOMEM`. The new chunk is pushed onto the chunk list head and returned.
 
@@ -209,7 +214,7 @@ For every chunk, walking from the first header to the sentinel:
 8. The sum of block sizes equals the chunk's usable size.
 9. `RA_MMAPPED` is never set on a block inside a chunk.
 
-For every node on the large list: the mapping (`header − prev_size`) is page-aligned, `RA_MMAPPED | RA_IN_USE` are both set, `prev_size + size` is a multiple of 4096, and `next->prev == it`.
+For every node on the large list: the mapping (`header − prev_size`) is page-aligned, `RA_MMAPPED | RA_IN_USE` are both set and no other flag is, `prev_size + size` is a multiple of 4096, and `next->prev == it`.
 
 On the first violation: message with chunk address, block address and which rule, via `write(2)`, then `abort()`. Walking is O(heap) and takes the lock; it is for tests and `RUNALLOC_CHECK=1`, never the hot path.
 

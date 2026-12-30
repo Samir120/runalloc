@@ -1,6 +1,7 @@
 #include "block.h"
 #include "check.h"
 #include "debug.h"
+#include "large.h"
 #include "runalloc.h"
 
 #include <signal.h>
@@ -150,21 +151,33 @@ static void break_membership(ra_block *block) {
     ra_block_next(block)->header.size_flags |= RA_PREV_IN_USE;
 }
 
-// Applies damage to a live block in a child process and expects the child to die
-// from abort(). The parent's heap is unaffected. Once damage frees the block, the
-// list is that block followed by the rest of the chunk.
-static void check_aborts(void (*damage)(ra_block *)) {
-    void *p = ra_malloc(100);
-    void *guard = ra_malloc(16);
-    CHECK(p != nullptr);
-    CHECK(guard != nullptr);
+static void break_large_flags(ra_block *block) {
+    block->header.size_flags &= ~RA_IN_USE;
+}
 
+// The end of the mapping stays where it is, only its start is wrong.
+static void break_large_offset(ra_block *block) {
+    block->header.prev_size += RA_ALIGN;
+    block->header.size_flags -= RA_ALIGN;
+}
+
+static void break_large_size(ra_block *block) {
+    block->header.size_flags += RA_ALIGN;
+}
+
+static void break_large_prev([[maybe_unused]] ra_block *block) {
+    ra_large_first()->next->prev = nullptr;
+}
+
+// Applies damage to block in a child process and expects the child to die from
+// abort(). The parent's heap is unaffected.
+static void check_aborts_on(ra_block *block, void (*damage)(ra_block *)) {
     pid_t pid = fork();
     CHECK(pid >= 0);
     if (pid == 0) {
         prctl(PR_SET_DUMPABLE, 0); // no core dump for an expected abort
         close(STDERR_FILENO);
-        damage(ra_block_from_payload(p));
+        damage(block);
         ra_check_heap();
         _exit(EXIT_SUCCESS);
     }
@@ -172,8 +185,31 @@ static void check_aborts(void (*damage)(ra_block *)) {
     int status;
     CHECK(waitpid(pid, &status, 0) == pid);
     CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+}
+
+// Damages a block in a chunk. Once damage frees the block, the list is that block
+// followed by the rest of the chunk.
+static void check_aborts(void (*damage)(ra_block *)) {
+    void *p = ra_malloc(100);
+    void *guard = ra_malloc(16);
+    CHECK(p != nullptr);
+    CHECK(guard != nullptr);
+    check_aborts_on(ra_block_from_payload(p), damage);
     ra_free(p);
     ra_free(guard);
+}
+
+// Damages one of two large blocks. The heap is in order until then, although the
+// second one starts further into its mapping than usual.
+static void check_large_aborts(void (*damage)(ra_block *)) {
+    ra_block *block = ra_large_alloc(RA_LARGE_THRESHOLD, RA_ALIGN);
+    ra_block *aligned = ra_large_alloc(RA_LARGE_THRESHOLD, 1024);
+    CHECK(block != nullptr);
+    CHECK(aligned != nullptr);
+    ra_check_heap();
+    check_aborts_on(block, damage);
+    ra_large_free(block);
+    ra_large_free(aligned);
 }
 
 int main(void) {
@@ -196,6 +232,11 @@ int main(void) {
     check_aborts(break_list_end);
     check_aborts(break_list_length);
     check_aborts(break_membership);
+
+    check_large_aborts(break_large_flags);
+    check_large_aborts(break_large_offset);
+    check_large_aborts(break_large_size);
+    check_large_aborts(break_large_prev);
 
     ra_check_heap();
     return EXIT_SUCCESS;

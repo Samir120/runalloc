@@ -31,6 +31,15 @@ void ra_freelist_add(ra_block *block);
 // Lock: held.
 [[nodiscard]] bool ra_freelist_resize(ra_block *block, size_t size);
 
+// Moves the start of block forward until its payload is aligned, then cuts it down to
+// size. What is left over on either side is freed.
+// Pre:  block lies in a chunk, is in use and has at least size + alignment + RA_MIN_BLOCK
+//       bytes; size comes from ra_block_size_for; alignment is a power of two > RA_ALIGN.
+// Post: an in-use block of at least size bytes, its payload aligned to alignment. The
+//       old payload's contents are lost; do not use block again.
+// Lock: held.
+[[nodiscard]] ra_block *ra_freelist_align(ra_block *block, size_t size, size_t alignment);
+
 // Post: the first block on the list, or nullptr if it is empty; follow fd for the
 //       rest. For the heap checker.
 // Lock: held.

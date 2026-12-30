@@ -3,6 +3,7 @@
 #include "arena.h"
 #include "block.h"
 #include "freelist.h"
+#include "large.h"
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -191,10 +192,32 @@ static void check_free_list(size_t free_blocks) {
             nullptr);
 }
 
+// A large block belongs to no chunk, so the reports name chunk 0x0.
+static void check_large_blocks(void) {
+    const ra_large *prev = nullptr;
+
+    // The check of prev ends the loop on corrupt links, as in check_free_list.
+    for (ra_large *large = ra_large_first(); large != nullptr; large = large->next) {
+        const ra_block *block = ra_large_block(large);
+        size_t offset = block->header.prev_size;
+        size_t flags = block->header.size_flags & RA_FLAG_MASK;
+
+        require(large->prev == prev, "prev disagrees with the previous large block", nullptr,
+                block);
+        require(flags == (RA_IN_USE | RA_MMAPPED), "wrong flags on a large block", nullptr, block);
+        require(((uintptr_t)block - offset) % RA_PAGE_SIZE == 0,
+                "mapping of a large block does not start on a page", nullptr, block);
+        require((offset + ra_block_size(block)) % RA_PAGE_SIZE == 0,
+                "mapping of a large block is not whole pages", nullptr, block);
+        prev = large;
+    }
+}
+
 void ra_debug_check_heap(void) {
     size_t free_blocks = 0;
     for (ra_chunk *chunk = ra_arena_chunks(); chunk != nullptr; chunk = chunk->next) {
         free_blocks += check_chunk(chunk);
     }
     check_free_list(free_blocks);
+    check_large_blocks();
 }
