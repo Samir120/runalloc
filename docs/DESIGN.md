@@ -78,11 +78,11 @@ src/large.c/.h       dedicated-mapping path (mmap / munmap / mremap)
 src/runalloc.c       public functions: argument checks, locking, dispatch
 src/debug.c/.h       ra_debug_check_heap, ra_get_stats, ra_log, RA_ASSERT, env flags
 shim/shim.c          libc-named exports → ra_*
-tests/               check.h, test_basic, test_align, test_heap, test_freelist, test_realloc, test_large, test_threads, stress
+tests/               check.h, test_basic, test_align, test_heap, test_bins, test_freelist, test_realloc, test_large, test_threads, stress
 bench/bench.c        workloads; built once against ra_* and once against glibc (-DRA_BENCH_GLIBC)
 ```
 
-Dependency direction is strictly downward: `shim` → `runalloc` → {`freelist`, `large`, `debug`} → `arena` → `block`. `freelist`, `large` and `debug` are on the same level: `freelist.c` and `large.c` need `RA_ASSERT`, and the checker in `debug.c` reads the free list and the large list. Only the `.c` files do this; none of the three headers includes another. `src/` never includes anything from `shim/`, `tests/` or `bench/`. Only `runalloc.c` takes the lock; everything below it documents `Lock: held` and never locks.
+Dependency direction is strictly downward: `shim` → `runalloc` → {`freelist`, `large`, `debug`} → `arena` → `block`. `freelist`, `large` and `debug` are on the same level: `freelist.c` and `large.c` need `RA_ASSERT`, and the checker in `debug.c` reads the bins and the large list. Only the `.c` files do this; none of the three headers includes another. `src/` never includes anything from `shim/`, `tests/` or `bench/`. Only `runalloc.c` takes the lock; everything below it documents `Lock: held` and never locks.
 
 ## Memory layout
 
@@ -158,7 +158,7 @@ A block size ≥ `RA_LARGE_THRESHOLD` gets its own mapping of `ra_round_up(block
 | Bin | Block sizes | Rule |
 |---:|---|---|
 | 0–62 | 32, 48, …, 1024 (step 16) | exact: `idx = (size − 32) / 16` |
-| 63–68 | (1 KiB, 2 KiB], (2, 4], (4, 8], (8, 16], (16, 32], (32, 64] KiB | geometric: `idx = 63 + (floor(log2(size − 1)) − 10)` using `__builtin_clzl` |
+| 63–68 | (1 KiB, 2 KiB], (2, 4], (4, 8], (8, 16], (16, 32], (32, 64] KiB | geometric: `idx = 63 + (floor(log2(size − 1)) − 10)` using `stdc_bit_width` from `<stdbit.h>` |
 | 69 | > 64 KiB | everything larger, including fresh chunk blocks |
 
 Each bin is a doubly-linked list through `fd`/`bk`, unsorted, LIFO insert. `ra_bin_index(size)` is pure and has its own test.
