@@ -2,29 +2,44 @@
 
 #include "debug.h"
 
+#include <stdbit.h>
 #include <stdint.h>
 
-// Head of the list. The first block's bk and the last block's fd are nullptr.
+// The first block in each bin. Its bk and the last block's fd are nullptr.
 // Lock: held.
-static ra_block *head = nullptr;
+static ra_block *bins[RA_NBINS];
 
-// Pre:  block is free and not on the list.
-// Lock: held.
-static void list_push(ra_block *block) {
-    block->fd = head;
-    block->bk = nullptr;
-    if (head != nullptr) {
-        head->bk = block;
+size_t ra_bin_index(size_t size) {
+    RA_ASSERT(size >= RA_MIN_BLOCK);
+
+    if (size <= RA_EXACT_MAX) {
+        return (size - RA_MIN_BLOCK) / RA_ALIGN;
     }
-    head = block;
+    // The bit width goes up by one each time size - 1 doubles. Without the - 1, a power
+    // of two would end up one bin too high.
+    size_t bin = RA_EXACT_BINS + stdc_bit_width(size - 1) - stdc_bit_width(RA_EXACT_MAX);
+    return bin < RA_NBINS ? bin : RA_NBINS - 1;
 }
 
-// Pre:  block is on the list.
+// Pre:  block is free, its size is final and it is not in a bin.
 // Lock: held.
-static void list_remove(ra_block *block) {
+static void bin_push(ra_block *block) {
+    ra_block **head = &bins[ra_bin_index(ra_block_size(block))];
+    block->fd = *head;
+    block->bk = nullptr;
+    if (*head != nullptr) {
+        (*head)->bk = block;
+    }
+    *head = block;
+}
+
+// Pre:  block is in a bin and its size has not changed since it was put there.
+// Lock: held.
+static void bin_remove(ra_block *block) {
     if (block->bk == nullptr) {
-        RA_ASSERT(head == block);
-        head = block->fd;
+        ra_block **head = &bins[ra_bin_index(ra_block_size(block))];
+        RA_ASSERT(*head == block);
+        *head = block->fd;
     } else {
         RA_ASSERT(block->bk->fd == block);
         block->bk->fd = block->fd;
@@ -62,12 +77,12 @@ void ra_freelist_add(ra_block *block) {
     size_t size = ra_block_size(block);
     ra_block *next = ra_block_next(block);
     if (!ra_block_in_use(next)) {
-        list_remove(next);
+        bin_remove(next);
         size += ra_block_size(next);
     }
     if (!ra_block_prev_in_use(block)) {
         block = ra_block_prev(block);
-        list_remove(block);
+        bin_remove(block);
         size += ra_block_size(block);
     }
 
@@ -78,17 +93,20 @@ void ra_freelist_add(ra_block *block) {
     next = ra_block_next(block);
     next->header.prev_size = size;
     next->header.size_flags &= ~RA_PREV_IN_USE;
-    list_push(block);
+    bin_push(block);
 }
 
 ra_block *ra_freelist_take(size_t size) {
-    for (ra_block *block = head; block != nullptr; block = block->fd) {
-        if (ra_block_size(block) >= size) {
-            list_remove(block);
-            block->header.size_flags |= RA_IN_USE;
-            ra_block_next(block)->header.size_flags |= RA_PREV_IN_USE;
-            split(block, size);
-            return block;
+    // Only the first bin can hold blocks that are too small.
+    for (size_t bin = ra_bin_index(size); bin < RA_NBINS; bin++) {
+        for (ra_block *block = bins[bin]; block != nullptr; block = block->fd) {
+            if (ra_block_size(block) >= size) {
+                bin_remove(block);
+                block->header.size_flags |= RA_IN_USE;
+                ra_block_next(block)->header.size_flags |= RA_PREV_IN_USE;
+                split(block, size);
+                return block;
+            }
         }
     }
     return nullptr;
@@ -104,7 +122,7 @@ bool ra_freelist_resize(ra_block *block, size_t size) {
         if (ra_block_in_use(next) || available + ra_block_size(next) < size) {
             return false;
         }
-        list_remove(next);
+        bin_remove(next);
         available += ra_block_size(next);
         ra_set_header(block, available, block->header.size_flags & RA_FLAG_MASK);
         ra_block_next(block)->header.size_flags |= RA_PREV_IN_USE;
@@ -132,6 +150,7 @@ ra_block *ra_freelist_align(ra_block *block, size_t size, size_t alignment) {
     return block;
 }
 
-const ra_block *ra_freelist_first(void) {
-    return head;
+const ra_block *ra_freelist_first(size_t bin) {
+    RA_ASSERT(bin < RA_NBINS);
+    return bins[bin];
 }

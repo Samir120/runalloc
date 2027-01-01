@@ -8,8 +8,8 @@ constexpr size_t NBLOCKS = 64;
 
 // Post: true if the heap is back to one free block that fills the chunk.
 static bool heap_is_whole(void) {
-    const ra_block *first = ra_freelist_first();
-    return first != nullptr && first->fd == nullptr && ra_block_size(first) == RA_CHUNK_USABLE;
+    const ra_block *first = ra_chunk_first(ra_arena_chunks());
+    return !ra_block_in_use(first) && ra_block_size(first) == RA_CHUNK_USABLE;
 }
 
 static ra_block *take(size_t size) {
@@ -79,10 +79,9 @@ static void test_merge_checkerboard(void) {
     CHECK(heap_is_whole());
 }
 
-// A block that fills the chunk exactly leaves the list empty.
+// A block that fills the chunk exactly leaves nothing to take.
 static void test_exhaust(void) {
     ra_block *all = take(RA_CHUNK_USABLE);
-    CHECK(ra_freelist_first() == nullptr);
     CHECK(ra_freelist_take(RA_MIN_BLOCK) == nullptr);
     add(all);
     CHECK(heap_is_whole());
@@ -145,14 +144,76 @@ static void test_grow_to_chunk_end(void) {
     ra_block *block = take(32);
     CHECK(!resize(block, RA_CHUNK_USABLE + RA_ALIGN));
     CHECK(resize(block, RA_CHUNK_USABLE));
-    CHECK(ra_freelist_first() == nullptr);
+    CHECK(ra_freelist_take(RA_MIN_BLOCK) == nullptr);
     CHECK(!resize(block, RA_CHUNK_USABLE + RA_ALIGN));
     add(block);
     CHECK(heap_is_whole());
 }
 
+// A block of exactly the requested size wins, even though a larger one was freed later.
+static void test_exact_fit(void) {
+    ra_block *small = take(64);
+    ra_block *guard = take(32);
+    ra_block *large = take(128);
+    ra_block *end = take(32);
+    add(small);
+    add(large);
+
+    CHECK(take(64) == small);
+
+    add(small);
+    add(guard);
+    add(end);
+    CHECK(heap_is_whole());
+}
+
+// With nothing in its own bin, a request goes to the next larger block, and what is left
+// of that block goes to the bin for its new size.
+static void test_next_bin(void) {
+    ra_block *small = take(64);
+    ra_block *guard = take(32);
+    ra_block *large = take(128);
+    ra_block *end = take(32);
+    add(small);
+    add(large);
+
+    CHECK(take(80) == large);
+    ra_block *rest = ra_block_next(large);
+    CHECK(!ra_block_in_use(rest));
+    CHECK(ra_freelist_first(ra_bin_index(128)) == nullptr);
+    CHECK(ra_freelist_first(ra_bin_index(48)) == rest);
+    CHECK(take(48) == rest);
+
+    add(large);
+    add(rest);
+    add(guard);
+    add(end);
+    CHECK(heap_is_whole());
+}
+
+// 1040 and 2048 share a bin, so a block found there can be too small. The smaller one is
+// freed last and comes first in the bin.
+static void test_first_fit_in_bin(void) {
+    CHECK(ra_bin_index(1040) == ra_bin_index(2048));
+    ra_block *large = take(2048);
+    ra_block *guard = take(32);
+    ra_block *small = take(1040);
+    ra_block *end = take(32);
+    add(large);
+    add(small);
+    CHECK(ra_freelist_first(ra_bin_index(2048)) == small);
+
+    CHECK(take(2048) == large);
+    CHECK(take(1040) == small);
+
+    add(large);
+    add(small);
+    add(guard);
+    add(end);
+    CHECK(heap_is_whole());
+}
+
 int main(void) {
-    CHECK(ra_freelist_first() == nullptr);
     CHECK(ra_freelist_take(RA_MIN_BLOCK) == nullptr);
 
     ra_chunk *chunk = ra_arena_grow();
@@ -166,5 +227,8 @@ int main(void) {
     test_shrink();
     test_grow();
     test_grow_to_chunk_end();
+    test_exact_fit();
+    test_next_bin();
+    test_first_fit_in_bin();
     return EXIT_SUCCESS;
 }

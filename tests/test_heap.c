@@ -95,24 +95,14 @@ static void double_free_merged(ra_block *block) {
     ra_free(ra_block_payload(guard));
 }
 
-// Cuts a free block in two and gets everything right except that the halves are
-// neighbours.
+// Frees two neighbours, but makes the first believe that the second is in use, so that
+// they do not merge. Everything else about them is right.
 static void break_coalescing(ra_block *block) {
-    ra_free(ra_block_payload(block));
-    size_t size = ra_block_size(block);
-    size_t half = RA_MIN_BLOCK;
     ra_block *next = ra_block_next(block);
-
-    ra_set_header(block, half, RA_PREV_IN_USE);
-    ra_block *tail = ra_block_next(block);
-    ra_set_header(tail, size - half, 0);
-    tail->header.prev_size = half;
-    next->header.prev_size = size - half;
-
-    tail->bk = block;
-    tail->fd = block->fd;
-    tail->fd->bk = tail;
-    block->fd = tail;
+    ra_free(ra_block_payload(next));
+    next->header.size_flags |= RA_IN_USE;
+    ra_free(ra_block_payload(block));
+    next->header.size_flags &= ~RA_IN_USE;
 }
 
 // Every block after the first one drops off the list.
@@ -126,18 +116,18 @@ static void break_bk(ra_block *block) {
     block->bk = (ra_block *)(uintptr_t)8;
 }
 
-// The list goes on after its last block.
+// The list goes on from the second block to an address outside the heap.
 static void break_list_end(ra_block *block) {
     ra_free(ra_block_payload(block));
     block->fd->fd = (ra_block *)(uintptr_t)8;
 }
 
 // Links a node that lies inside a free block, as if a merge had forgotten to remove
-// it. All links are consistent, so only the length of the list gives it away.
+// it. Its links and its size are plausible, so only the length of the list gives it away.
 static void break_list_length(ra_block *block) {
     ra_free(ra_block_payload(block));
     ra_block *stale = block + 1;
-    ra_set_header(stale, RA_MIN_BLOCK, RA_PREV_IN_USE);
+    ra_set_header(stale, ra_block_size(block), RA_PREV_IN_USE);
     stale->bk = block;
     stale->fd = block->fd;
     stale->fd->bk = stale;
@@ -149,6 +139,20 @@ static void break_membership(ra_block *block) {
     ra_free(ra_block_payload(block));
     block->header.size_flags |= RA_IN_USE;
     ra_block_next(block)->header.size_flags |= RA_PREV_IN_USE;
+}
+
+// Moves the end of the second block in the bin 16 bytes on, into the block after it. All
+// headers agree on that, but the block is now too large for its bin.
+static void break_bin(ra_block *block) {
+    ra_free(ra_block_payload(block));
+    ra_block *second = block->fd;
+    size_t size = ra_block_size(second) + RA_ALIGN;
+    size_t next_size = ra_block_size(ra_block_next(second)) - RA_ALIGN;
+
+    ra_set_header(second, size, RA_PREV_IN_USE);
+    ra_block *next = ra_block_next(second);
+    ra_set_header(next, next_size, RA_IN_USE);
+    next->header.prev_size = size;
 }
 
 static void break_large_flags(ra_block *block) {
@@ -187,16 +191,20 @@ static void check_aborts_on(ra_block *block, void (*damage)(ra_block *)) {
     CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
 }
 
-// Damages a block in a chunk. Once damage frees the block, the list is that block
-// followed by the rest of the chunk.
+// Damages a block in a chunk. Another block of the same size is free already, so once
+// damage frees the block, that one follows it on the list.
 static void check_aborts(void (*damage)(ra_block *)) {
     void *p = ra_malloc(100);
     void *guard = ra_malloc(16);
-    CHECK(p != nullptr);
-    CHECK(guard != nullptr);
+    void *listed = ra_malloc(100);
+    void *end = ra_malloc(32); // keeps listed apart from the rest of the chunk
+    CHECK(p != nullptr && guard != nullptr && listed != nullptr && end != nullptr);
+    ra_free(listed);
+    ra_check_heap();
     check_aborts_on(ra_block_from_payload(p), damage);
     ra_free(p);
     ra_free(guard);
+    ra_free(end);
 }
 
 // Damages one of two large blocks. The heap is in order until then, although the
@@ -232,6 +240,7 @@ int main(void) {
     check_aborts(break_list_end);
     check_aborts(break_list_length);
     check_aborts(break_membership);
+    check_aborts(break_bin);
 
     check_large_aborts(break_large_flags);
     check_large_aborts(break_large_offset);

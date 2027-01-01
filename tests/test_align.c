@@ -1,6 +1,5 @@
 #include "arena.h"
 #include "check.h"
-#include "freelist.h"
 #include "large.h"
 #include "runalloc.h"
 
@@ -30,8 +29,9 @@ static void test_malloc(void) {
 
 // Post: true if the only chunk is one free block again and no large block is left.
 static bool is_heap_empty(void) {
-    const ra_block *first = ra_freelist_first();
-    return ra_arena_chunks()->next == nullptr && first->fd == nullptr &&
+    ra_chunk *chunk = ra_arena_chunks();
+    const ra_block *first = ra_chunk_first(chunk);
+    return chunk->next == nullptr && !ra_block_in_use(first) &&
            ra_block_size(first) == RA_CHUNK_USABLE && ra_large_first() == nullptr;
 }
 

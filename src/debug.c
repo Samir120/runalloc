@@ -129,10 +129,12 @@ static const ra_chunk *chunk_of(const ra_block *block) {
     return nullptr;
 }
 
-// Post: true if the list leads to block: from its predecessor, or from the head.
+// Pre:  block is free and its size is at least RA_MIN_BLOCK.
+// Post: true if a bin leads to block: from its predecessor, or from the head of the bin
+//       for its size.
 static bool is_listed(const ra_block *block) {
     if (block->bk == nullptr) {
-        return ra_freelist_first() == block;
+        return ra_freelist_first(ra_bin_index(ra_block_size(block))) == block;
     }
     return chunk_of(block->bk) != nullptr && block->bk->fd == block;
 }
@@ -159,7 +161,7 @@ static size_t check_chunk(ra_chunk *chunk) {
         if (!ra_block_in_use(block)) {
             // check_prev has just confirmed this flag.
             require(ra_block_prev_in_use(block), "two adjacent free blocks", chunk, block);
-            require(is_listed(block), "free block is not on the free list", chunk, block);
+            require(is_listed(block), "free block is not in its bin", chunk, block);
             free_blocks++;
         }
 
@@ -174,29 +176,35 @@ static size_t check_chunk(ra_chunk *chunk) {
 }
 
 // Pre:  every chunk has passed check_chunk; free_blocks is the sum of the results.
-static void check_free_list(size_t free_blocks) {
-    const ra_block *prev = nullptr;
+static void check_bins(size_t free_blocks) {
     size_t listed = 0;
 
-    // Each node has one bk and must match the node we came from, so no node can be
-    // reached twice and the loop ends even if the links are corrupt.
-    for (const ra_block *block = ra_freelist_first(); block != nullptr; block = block->fd) {
-        const ra_chunk *chunk = chunk_of(block);
-        require(chunk != nullptr, "free list leads outside the heap", chunk, block);
-        require(!ra_block_in_use(block), "block on the free list is in use", chunk, block);
-        require(block->bk == prev, "bk disagrees with the previous list node", chunk, block);
-        prev = block;
-        listed++;
+    for (size_t bin = 0; bin < RA_NBINS; bin++) {
+        const ra_block *prev = nullptr;
+
+        // Each node has one bk and must match the node we came from, so no node can be
+        // reached twice and the loop ends even if the links are corrupt.
+        for (const ra_block *block = ra_freelist_first(bin); block != nullptr; block = block->fd) {
+            const ra_chunk *chunk = chunk_of(block);
+            require(chunk != nullptr, "bin leads outside the heap", chunk, block);
+            require(!ra_block_in_use(block), "block in a bin is in use", chunk, block);
+            require(block->bk == prev, "bk disagrees with the previous block in the bin", chunk,
+                    block);
+            require(ra_bin_index(ra_block_size(block)) == bin, "block is in the wrong bin", chunk,
+                    block);
+            prev = block;
+            listed++;
+        }
     }
-    require(listed == free_blocks, "free list length disagrees with the free block count", nullptr,
-            nullptr);
+    require(listed == free_blocks, "number of blocks in bins disagrees with the free block count",
+            nullptr, nullptr);
 }
 
 // A large block belongs to no chunk, so the reports name chunk 0x0.
 static void check_large_blocks(void) {
     const ra_large *prev = nullptr;
 
-    // The check of prev ends the loop on corrupt links, as in check_free_list.
+    // The check of prev ends the loop on corrupt links, as in check_bins.
     for (ra_large *large = ra_large_first(); large != nullptr; large = large->next) {
         const ra_block *block = ra_large_block(large);
         size_t offset = block->header.prev_size;
@@ -218,6 +226,6 @@ void ra_debug_check_heap(void) {
     for (ra_chunk *chunk = ra_arena_chunks(); chunk != nullptr; chunk = chunk->next) {
         free_blocks += check_chunk(chunk);
     }
-    check_free_list(free_blocks);
+    check_bins(free_blocks);
     check_large_blocks();
 }

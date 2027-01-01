@@ -5,20 +5,35 @@
 
 #include <stddef.h>
 
-// The free list holds every free block of every chunk exactly once, and no two
-// free blocks are neighbours. Every function that changes it keeps that true.
+// Bins sort free blocks by size. The first RA_EXACT_BINS hold one block size each, from
+// RA_MIN_BLOCK to RA_EXACT_MAX. The sizes in each later bin reach up to twice the limit
+// of the bin before it, and the last bin has no limit.
+constexpr size_t RA_NBINS = 70;
+constexpr size_t RA_EXACT_MAX = 1024;
+constexpr size_t RA_EXACT_BINS = (RA_EXACT_MAX - RA_MIN_BLOCK) / RA_ALIGN + 1;
 
-// Frees block: merges it with its free neighbours and puts the result on the list.
-// Pre:  block lies in a chunk and is not on the list: either in use, or the single
+static_assert(RA_EXACT_BINS == 63);
+static_assert(RA_EXACT_BINS < RA_NBINS);
+
+// Pre:  size is a block size: a multiple of RA_ALIGN, >= RA_MIN_BLOCK.
+// Post: the bin for size, below RA_NBINS. A larger size never has a lower bin.
+// Lock: not needed, it only computes.
+[[nodiscard]] size_t ra_bin_index(size_t size);
+
+// Every free block of every chunk is in exactly one bin, the one for its size, and no
+// two free blocks are neighbours. Every function that changes a bin keeps that true.
+
+// Frees block: merges it with its free neighbours and puts the result in its bin.
+// Pre:  block lies in a chunk and is not in a bin: either in use, or the single
 //       block of a new chunk.
 // Post: block may have become part of a larger block; do not use it again.
 // Lock: held.
 void ra_freelist_add(ra_block *block);
 
-// First fit in list order. Cuts off what the caller does not need, if that is
-// enough for a block of its own.
+// First fit, from the bin for size upward. Cuts off what the caller does not need, if
+// that is enough for a block of its own.
 // Pre:  size comes from ra_block_size_for.
-// Post: a block of at least size bytes, in use and off the list; or nullptr if no
+// Post: a block of at least size bytes, in use and in no bin; or nullptr if no
 //       free block is large enough.
 // Lock: held.
 [[nodiscard]] ra_block *ra_freelist_take(size_t size);
@@ -40,9 +55,10 @@ void ra_freelist_add(ra_block *block);
 // Lock: held.
 [[nodiscard]] ra_block *ra_freelist_align(ra_block *block, size_t size, size_t alignment);
 
-// Post: the first block on the list, or nullptr if it is empty; follow fd for the
-//       rest. For the heap checker.
+// Pre:  bin < RA_NBINS.
+// Post: the first block in the bin, or nullptr if it is empty; follow fd for the rest.
+//       For the heap checker.
 // Lock: held.
-const ra_block *ra_freelist_first(void);
+const ra_block *ra_freelist_first(size_t bin);
 
 #endif
